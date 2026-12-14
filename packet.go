@@ -1,8 +1,11 @@
 package packet
 
 import (
-	"github.com/pkg/errors"
+	"encoding/binary"
+	"errors"
 )
+
+var errIndexOutOfRange = errors.New("index out of range")
 
 type Packet struct {
 	OpCode int16
@@ -11,165 +14,179 @@ type Packet struct {
 	Data   []byte
 }
 
+//go:noinline
+func (p *Packet) grow(n int) {
+	need := len(p.Data) + n
+	newCap := cap(p.Data) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 32 {
+		newCap = 32
+	}
+	buf := make([]byte, len(p.Data), newCap)
+	copy(buf, p.Data)
+	p.Data = buf
+}
+
 func (p *Packet) New(opCode int16) {
 	p.OpCode = opCode
-	p.Data = make([]byte, 0)
+	p.Index = 0
+	p.Size = 0
+	if cap(p.Data) == 0 {
+		p.Data = make([]byte, 0, 32)
+	} else {
+		p.Data = p.Data[:0]
+	}
 }
 
 func (p *Packet) Fill(data []byte) {
-	p.Size = (int16)((int16(data[0]&0xFF) << 8) | int16(data[1]&0xFF))
-	p.OpCode = (int16)((int16(data[2]&0xFF) << 8) | int16(data[3]&0xFF))
-
-	p.Data = make([]byte, 0)
-
-	for i := 4; i < len(data); i++ {
-		p.Data = append(p.Data, data[i])
+	if len(data) < 4 {
+		p.Size = 0
+		p.OpCode = 0
+		p.Index = 0
+		p.Data = p.Data[:0]
+		return
 	}
+
+	p.Size = int16(binary.BigEndian.Uint16(data[0:2]))
+	p.OpCode = int16(binary.BigEndian.Uint16(data[2:4]))
+	p.Index = 0
+
+	payload := data[4:]
+	if len(payload) == 0 {
+		p.Data = p.Data[:0]
+		return
+	}
+	if cap(p.Data) >= len(payload) {
+		p.Data = p.Data[:len(payload)]
+	} else {
+		p.Data = make([]byte, len(payload))
+	}
+	copy(p.Data, payload)
 }
 
 func (p *Packet) Resume(data []byte) {
-	for i := 0; i < len(data); i++ {
-		p.Data = append(p.Data, data[i])
-	}
+	p.Data = append(p.Data, data...)
 }
 
 func (p *Packet) IsDone() bool {
-	if p.Size == int16(len(p.Data)) {
-		return true
-	} else {
-		return false
-	}
+	return p.Size == int16(len(p.Data))
 }
 
 func (p *Packet) GetBytes() []byte {
-	size := len(p.Data)
-
-	var ret []byte
-
-	ret = append(ret, (byte)((size>>8)&0xFF))
-	ret = append(ret, (byte)(size&0xFF))
-	ret = append(ret, (byte)((p.OpCode>>8)&0xFF))
-	ret = append(ret, (byte)(p.OpCode&0xFF))
-
-	for i := 0; i < len(p.Data); i++ {
-		ret = append(ret, p.Data[i])
-	}
+	n := len(p.Data)
+	ret := make([]byte, 4+n)
+	binary.BigEndian.PutUint16(ret[0:2], uint16(n))
+	binary.BigEndian.PutUint16(ret[2:4], uint16(p.OpCode))
+	copy(ret[4:], p.Data)
 	return ret
 }
 
 func (p *Packet) WriteByte(value byte) {
-	p.Data = append(p.Data, (byte)(value&0xFF))
+	p.Data = append(p.Data, value)
 	p.Size++
 }
 
 func (p *Packet) WriteShort(value int16) {
-	p.Data = append(p.Data, (byte)((value>>8)&0xFF))
-	p.Data = append(p.Data, (byte)(value&0xFF))
+	p.Data = append(p.Data, byte(value>>8), byte(value))
 	p.Size += 2
 }
 
 func (p *Packet) WriteInteger(value int) {
-	p.Data = append(p.Data, (byte)((value>>24)&0xFF))
-	p.Data = append(p.Data, (byte)((value>>16)&0xFF))
-	p.Data = append(p.Data, (byte)((value>>8)&0xFF))
-	p.Data = append(p.Data, (byte)((value)&0xFF))
+	p.Data = append(p.Data, byte(value>>24), byte(value>>16), byte(value>>8), byte(value))
 	p.Size += 4
 }
 
 func (p *Packet) WriteString(value string) {
-	b := []byte(value)
-
-	p.Data = append(p.Data, (byte)((len(b)>>8)&0xFF))
-	p.Data = append(p.Data, (byte)(len(b)&0xFF))
-
-	for i := 0; i < len(b); i++ {
-		p.Data = append(p.Data, (byte)(b[i]&0xFF))
+	n := len(value)
+	if cap(p.Data)-len(p.Data) < 2+n {
+		p.grow(2 + n)
 	}
-
-	p.Size += int16(len(b)) + 2
+	p.Data = append(p.Data, byte(n>>8), byte(n))
+	p.Data = append(p.Data, value...)
+	p.Size += int16(n) + 2
 }
 
 func (p *Packet) WriteBytes(value []byte) {
-	p.Data = append(p.Data, (byte)((len(value)>>8)&0xFF))
-	p.Data = append(p.Data, (byte)(len(value)&0xFF))
-
-	for i := 0; i < len(value); i++ {
-		p.Data = append(p.Data, (byte)(value[i]&0xFF))
+	n := len(value)
+	if cap(p.Data)-len(p.Data) < 2+n {
+		p.grow(2 + n)
 	}
-
-	p.Size += int16(len(value)) + 2
+	p.Data = append(p.Data, byte(n>>8), byte(n))
+	p.Data = append(p.Data, value...)
+	p.Size += int16(n) + 2
 }
 
 func (p *Packet) ReadByte() (byte, error) {
-	if p.Index > int16(len(p.Data)) {
-		return 0, errors.New("index out of range")
+	idx := int(p.Index)
+	if idx < 0 || idx+1 > len(p.Data) {
+		return 0, errIndexOutOfRange
 	}
 
-	ret := (byte)(p.Data[p.Index] & 0xFF)
+	ret := p.Data[idx]
 	p.Index++
 	return ret, nil
 }
 
 func (p *Packet) ReadShort() (int16, error) {
-	if p.Index+1 > int16(len(p.Data)) {
-		return 0, errors.New("index out of range")
+	idx := int(p.Index)
+	if idx < 0 || idx+2 > len(p.Data) {
+		return 0, errIndexOutOfRange
 	}
 
-	ret := (int16)((int16(p.Data[p.Index]&0xFF) << 8) | int16(p.Data[p.Index+1]&0xFF))
+	ret := int16(binary.BigEndian.Uint16(p.Data[idx : idx+2]))
 	p.Index += 2
 	return ret, nil
 }
 
 func (p *Packet) ReadInteger() (int, error) {
-	if p.Index+3 > int16(len(p.Data)) {
-		return 0, errors.New("index out of range")
+	idx := int(p.Index)
+	if idx < 0 || idx+4 > len(p.Data) {
+		return 0, errIndexOutOfRange
 	}
 
-	ret := (int)((int(p.Data[p.Index]&0xFF) << 24) | (int(p.Data[p.Index+1]&0xFF) << 16) | (int(p.Data[p.Index+2]&0xFF) << 8) | int(p.Data[p.Index+3]&0xFF))
+	ret := int(binary.BigEndian.Uint32(p.Data[idx : idx+4]))
 	p.Index += 4
 	return ret, nil
 }
 
 func (p *Packet) ReadString() (string, error) {
-	if p.Index+1 > int16(len(p.Data)) {
-		return "", errors.New("index out of range")
+	idx := int(p.Index)
+	if idx < 0 || idx+2 > len(p.Data) {
+		return "", errIndexOutOfRange
 	}
 
-	length := (int16)((int16(p.Data[p.Index]&0xFF) << 8) | int16(p.Data[p.Index+1]&0xFF))
-	p.Index += 2
-
-	if p.Index+length-1 > int16(len(p.Data)) {
-		return "", errors.New("index out of range")
+	length := int(binary.BigEndian.Uint16(p.Data[idx : idx+2]))
+	start := idx + 2
+	if start+length > len(p.Data) {
+		return "", errIndexOutOfRange
 	}
 
-	var bret = make([]byte, 0)
-
-	for i := p.Index; i < p.Index+length; i++ {
-		bret = append(bret, (byte)(p.Data[i]&0xFF))
+	p.Index = int16(start + length)
+	if length == 0 {
+		return "", nil
 	}
-
-	p.Index += length
-	return string(bret), nil
+	return string(p.Data[start : start+length]), nil
 }
 
 func (p *Packet) ReadBytes() ([]byte, error) {
-	if p.Index+1 > int16(len(p.Data)) {
-		return []byte{}, errors.New("index out of range")
+	idx := int(p.Index)
+	if idx < 0 || idx+2 > len(p.Data) {
+		return []byte{}, errIndexOutOfRange
 	}
 
-	length := (int16)((int16(p.Data[p.Index]&0xFF) << 8) | int16(p.Data[p.Index+1]&0xFF))
-	p.Index += 2
-
-	if p.Index+length-1 > int16(len(p.Data)) {
-		return []byte{}, errors.New("index out of range")
+	length := int(binary.BigEndian.Uint16(p.Data[idx : idx+2]))
+	start := idx + 2
+	if start+length > len(p.Data) {
+		return []byte{}, errIndexOutOfRange
 	}
 
-	var bret = make([]byte, 0)
-
-	for i := p.Index; i < p.Index+length; i++ {
-		bret = append(bret, (byte)(p.Data[i]&0xFF))
+	p.Index = int16(start + length)
+	if length == 0 {
+		return []byte{}, nil
 	}
-
-	p.Index += length
+	bret := make([]byte, length)
+	copy(bret, p.Data[start:start+length])
 	return bret, nil
 }
